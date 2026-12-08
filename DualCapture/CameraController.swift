@@ -352,7 +352,8 @@ final class CameraController: NSObject, ObservableObject,
         sessionQueue.async { [weak self] in
             guard let self, let back = self.backDevice,
                   let backInput = self.session.inputs.compactMap({ $0 as? AVCaptureDeviceInput })
-                    .first(where: { $0.device === back }) else { return }
+                    .first(where: { $0.device === back }),
+                  spec != self.activeVideoSpec else { return }
             let previousSpec = self.activeVideoSpec
             let prevFormat = back.activeFormat
             let prevMinDur = back.activeVideoMinFrameDuration
@@ -366,7 +367,8 @@ final class CameraController: NSObject, ObservableObject,
                     back,
                     targetWidth: spec.sensorDimensions.width,
                     targetHeight: spec.sensorDimensions.height,
-                    fps: spec.fps
+                    fps: spec.fps,
+                    preservingZoom: prevZoom
                 )
                 backInput.videoMinFrameDurationOverride = CMTime(value: 1, timescale: spec.fps)
             } catch {
@@ -378,12 +380,11 @@ final class CameraController: NSObject, ObservableObject,
 
             if self.session.hardwareCost <= 1.0 {
                 self.activeVideoSpec = spec
-                try? back.lockForConfiguration()
-                let clampedZoom = min(back.activeFormat.videoMaxZoomFactor, max(back.minAvailableVideoZoomFactor, prevZoom))
-                back.videoZoomFactor = clampedZoom
-                back.unlockForConfiguration()
+                let appliedZoom = back.videoZoomFactor
                 let (minZ, maxZ, presets) = self.computeZoomCapabilities()
                 self.publish {
+                    let bounds = $0.previewLayers?.back.bounds.size ?? .zero
+                    StartupDiagnostics.record("format.applied from=\(previousSpec.rawValue) to=\(spec.rawValue) zoomBefore=\(prevZoom) zoomAfter=\(appliedZoom) previewBounds=\(bounds)")
                     $0.videoSpec = spec
                     $0.minZoom = minZ
                     $0.maxZoom = maxZ
@@ -617,7 +618,13 @@ final class CameraController: NSObject, ObservableObject,
         hasAudio = false
     }
 
-    private func setFormat(_ device: AVCaptureDevice, targetWidth: Int32, targetHeight: Int32, fps: Int32 = 30) throws {
+    private func setFormat(
+        _ device: AVCaptureDevice,
+        targetWidth: Int32,
+        targetHeight: Int32,
+        fps: Int32 = 30,
+        preservingZoom: CGFloat? = nil
+    ) throws {
         let tw = Double(targetWidth), th = Double(targetHeight)
         let targetFPS = Double(fps)
         var bestFormat: AVCaptureDevice.Format?
@@ -647,6 +654,10 @@ final class CameraController: NSObject, ObservableObject,
         let duration = CMTime(value: 1, timescale: fps)
         device.activeVideoMinFrameDuration = duration
         device.activeVideoMaxFrameDuration = duration
+        if let preservingZoom {
+            // 在切换格式的同一次会话配置中保持变焦，避免先显示默认倍率的画面。
+            device.videoZoomFactor = min(format.videoMaxZoomFactor, max(device.minAvailableVideoZoomFactor, preservingZoom))
+        }
         if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
         if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
     }
