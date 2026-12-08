@@ -226,7 +226,7 @@ struct CameraView: View {
         .buttonStyle(.plain)
         .onAppear {
             StartupDiagnostics.record("view.appear scene=\(scenePhase)")
-            if scenePhase == .active && recentMedia == nil {
+            if scenePhase != .background && recentMedia == nil {
                 camera.start()
             }
         }
@@ -235,6 +235,9 @@ struct CameraView: View {
             StartupDiagnostics.record("view.scene phase=\(phase)")
             if phase == .active && recentMedia == nil { camera.start() }
             if phase == .background { camera.stop() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in
+            if recentMedia == nil { camera.start() }
         }
         .onChange(of: camera.recording) { isRecording in
             if isRecording && activeSheet != .none {
@@ -420,7 +423,8 @@ struct CameraView: View {
     }
 
     private var shutterButton: some View {
-        let disabled = camera.preparingRecording || camera.savingVideo || (!camera.ready && !camera.recording)
+        let disabled = camera.changingVideoSpec || camera.preparingRecording
+            || camera.savingVideo || (!camera.ready && !camera.recording)
         return Button {
             if activeSheet != .none {
                 dismissSheet()
@@ -740,7 +744,9 @@ struct CameraView: View {
         let currentSpec = camera.videoSpec
         let supportedSpecs = camera.supportedVideoSpecs
         let specsForSelectedResolution = supportedSpecs.filter { $0.resolutionLabel == currentSpec.resolutionLabel }
-        let fpsOptions: [Int32] = [24, 30, 60, 120]
+        let resolutions = FormatResolutionOption.allCases.filter { option in
+            supportedSpecs.contains(where: option.matches)
+        }
 
         return VStack(spacing: 22) {
             sheetHeader(title: "格式")
@@ -755,15 +761,13 @@ struct CameraView: View {
                         .frame(width: 64, alignment: .trailing)
 
                     HStack(spacing: 12) {
-                        ForEach(FormatResolutionOption.allCases) { option in
+                        ForEach(resolutions) { option in
                             let isSelected = option.matches(currentSpec)
-                            let available = supportedSpecs.contains(where: option.matches)
                             Button {
                                 selectResolution(option)
                             } label: {
-                                formatOptionLabel(text: option.label, selected: isSelected, enabled: available)
+                                formatOptionLabel(text: option.label, selected: isSelected)
                             }
-                            .disabled(!available)
                             .accessibilityLabel("\(option.rawValue) 分辨率")
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
                         }
@@ -780,25 +784,21 @@ struct CameraView: View {
                         .frame(width: 64, alignment: .trailing)
 
                     HStack(spacing: 8) {
-                        ForEach(fpsOptions, id: \.self) { fps in
-                            let isSelected = currentSpec.fps == fps
-                            let targetSpec = specsForSelectedResolution.first { $0.fps == fps }
-                            let available = targetSpec != nil
+                        ForEach(specsForSelectedResolution) { spec in
+                            let isSelected = currentSpec == spec
                             Button {
-                                if let targetSpec {
-                                    camera.updateVideoSpec(targetSpec)
-                                }
+                                camera.updateVideoSpec(spec)
                             } label: {
-                                formatOptionLabel(text: "\(fps)", selected: isSelected, enabled: available)
+                                formatOptionLabel(text: "\(spec.fps)", selected: isSelected)
                             }
-                            .disabled(!available)
-                            .accessibilityLabel("\(fps) 帧每秒")
+                            .accessibilityLabel("\(spec.fps) 帧每秒")
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
                         }
                     }
                     Spacer(minLength: 0)
                 }
             }
+            .disabled(camera.changingVideoSpec)
             .padding(.horizontal, 16)
             .padding(.bottom, 24)
         }
@@ -807,7 +807,7 @@ struct CameraView: View {
         .background(LiquidGlassSheetBackground(cornerRadius: 36))
     }
 
-    private func formatOptionLabel(text: String, selected: Bool, enabled: Bool) -> some View {
+    private func formatOptionLabel(text: String, selected: Bool) -> some View {
         HStack(spacing: 5) {
             if selected {
                 Circle()
@@ -817,9 +817,7 @@ struct CameraView: View {
             Text(text)
                 .font(.system(size: 16, weight: selected ? .semibold : .medium, design: .rounded))
                 .monospacedDigit()
-                .foregroundStyle(
-                    selected ? cameraYellow : (enabled ? .white : .white.opacity(0.26))
-                )
+                .foregroundStyle(selected ? cameraYellow : .white)
         }
         .frame(minWidth: 44, minHeight: 44)
         .contentShape(Rectangle())

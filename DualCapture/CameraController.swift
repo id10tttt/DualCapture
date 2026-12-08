@@ -21,7 +21,8 @@ final class CameraController: NSObject, ObservableObject,
     @Published private(set) var elapsed: Double = 0
     @Published private(set) var status = ""
     @Published private(set) var videoSpec: VideoSpec = .hd1080p30
-    @Published private(set) var supportedVideoSpecs: [VideoSpec] = [.hd720p30, .hd1080p30]
+    @Published private(set) var supportedVideoSpecs: [VideoSpec] = []
+    @Published private(set) var changingVideoSpec = false
     @Published private(set) var microphoneUnavailable = false
     @Published private(set) var torchOn = false
     @Published private(set) var exposureBias: Float = 0.0
@@ -77,10 +78,25 @@ final class CameraController: NSObject, ObservableObject,
     private lazy var videoCompositor = FrameCompositor()
     private lazy var photoCompositor = FrameCompositor()
 
-    private var backDevice: AVCaptureDevice?
-    private var frontDevice: AVCaptureDevice?
+    private struct VideoConfiguration {
+        let spec: VideoSpec
+        let back: AVCaptureDevice
+        let front: AVCaptureDevice
+        let backFormat: AVCaptureDevice.Format
+        let frontFormat: AVCaptureDevice.Format
+
+        func usesSameInputs(as other: VideoConfiguration) -> Bool {
+            back === other.back && front === other.front && frontFormat === other.frontFormat
+        }
+    }
+
+    private var configurations: [VideoSpec: [VideoConfiguration]] = [:]
+    private var activeConfiguration: VideoConfiguration?
+    private var backDevice: AVCaptureDevice? { activeConfiguration?.back }
+    private var frontDevice: AVCaptureDevice? { activeConfiguration?.front }
+    private var activeVideoSpec: VideoSpec { activeConfiguration?.spec ?? .hd1080p30 }
+    private var verifiedVideoSpecs: [VideoSpec] { VideoSpec.allCases.filter { configurations[$0]?.isEmpty == false } }
     private var zoomScaleToHardware: CGFloat = 1.0
-    private var activeVideoSpec: VideoSpec = .hd1080p30
     private var hasAudio = false
 
     // Accessed on videoQueue only.
@@ -120,7 +136,7 @@ final class CameraController: NSObject, ObservableObject,
                 self.latestBackFrame = nil
                 self.latestFrontFrame = nil
                 self.publish {
-                    guard $0.wantsRunning, $0.ready else { return }
+                    guard $0.wantsRunning, $0.ready, !$0.changingVideoSpec else { return }
                     $0.ready = false
                     $0.startupFailed = true
                     $0.status = "相机运行异常"
@@ -141,7 +157,7 @@ final class CameraController: NSObject, ObservableObject,
                 self.latestBackFrame = nil
                 self.latestFrontFrame = nil
                 self.publish {
-                    guard $0.wantsRunning else { return }
+                    guard $0.wantsRunning, !$0.changingVideoSpec else { return }
                     $0.ready = false
                     $0.status = "相机已中断"
                 }
@@ -225,7 +241,8 @@ final class CameraController: NSObject, ObservableObject,
                 }
 
                 let (minZ, maxZ, presets) = self.computeZoomCapabilities()
-                let specs = self.computeSupportedVideoSpecs()
+                let zoom = (self.backDevice?.videoZoomFactor ?? 1.0) / self.zoomScaleToHardware
+                let specs = self.verifiedVideoSpecs
                 let currentSpec = self.activeVideoSpec
                 let microphoneAuthorization = AVCaptureDevice.authorizationStatus(for: .audio)
                 let milliseconds = (DispatchTime.now().uptimeNanoseconds - requestedAt) / 1_000_000
@@ -237,6 +254,7 @@ final class CameraController: NSObject, ObservableObject,
                     $0.microphoneUnavailable = microphoneAuthorization == .denied || microphoneAuthorization == .restricted
                     $0.videoSpec = currentSpec
                     $0.supportedVideoSpecs = specs
+                    $0.zoom = zoom
                     $0.minZoom = minZ
                     $0.maxZoom = maxZ
                     $0.zoomPresets = presets
@@ -247,12 +265,7 @@ final class CameraController: NSObject, ObservableObject,
                 }
             } catch {
                 StartupDiagnostics.record("session.start failed \(error.localizedDescription)")
-                if self.session.isRunning { self.session.stopRunning() }
-                self.session.beginConfiguration()
-                self.clearConfiguration()
-                self.session.commitConfiguration()
-                self.backDevice = nil
-                self.frontDevice = nil
+                self.resetSession()
                 self.publish {
                     guard $0.startGeneration == generation else { return }
                     $0.ready = false
@@ -270,6 +283,7 @@ final class CameraController: NSObject, ObservableObject,
         startGeneration += 1
         ready = false
         starting = false
+        changingVideoSpec = false
         preparingRecording = false
         torchOn = false
         if recording || savingVideo { beginBackgroundTask() }
@@ -303,6 +317,7 @@ final class CameraController: NSObject, ObservableObject,
 
     /// Updates back camera zoom using user-facing display zoom (e.g. 0.5x, 1x, 2x, 5x).
     func updateZoom(_ displayValue: CGFloat) {
+        guard !changingVideoSpec else { return }
         let clamped = min(maxZoom, max(minZoom, displayValue))
         zoom = clamped
         sessionQueue.async { [weak self] in
@@ -347,66 +362,88 @@ final class CameraController: NSObject, ObservableObject,
     }
 
     func updateVideoSpec(_ spec: VideoSpec) {
-        guard !recording, !savingVideo, spec != videoSpec else { return }
+        guard ready, !recording, !preparingRecording, !savingVideo, !changingVideoSpec,
+              spec != videoSpec, supportedVideoSpecs.contains(spec) else { return }
         lightFeedback.impactOccurred()
+        changingVideoSpec = true
+        let generation = startGeneration
         sessionQueue.async { [weak self] in
-            guard let self, let back = self.backDevice,
-                  let backInput = self.session.inputs.compactMap({ $0 as? AVCaptureDeviceInput })
-                    .first(where: { $0.device === back }),
-                  spec != self.activeVideoSpec else { return }
-            let previousSpec = self.activeVideoSpec
-            let prevFormat = back.activeFormat
-            let prevMinDur = back.activeVideoMinFrameDuration
-            let prevMaxDur = back.activeVideoMaxFrameDuration
-            let prevDurationOverride = backInput.videoMinFrameDurationOverride
-            let prevZoom = back.videoZoomFactor
+            self?.switchVideoSpec(spec, generation: generation)
+        }
+    }
 
-            self.session.beginConfiguration()
+    /// 优先保留当前前后摄，其他通过验证的镜头组合可用于切换或回退。
+    private func switchVideoSpec(_ spec: VideoSpec, generation: Int) {
+        guard let previous = activeConfiguration, let candidates = configurations[spec] else {
+            publish {
+                guard $0.startGeneration == generation else { return }
+                $0.changingVideoSpec = false
+            }
+            return
+        }
+        let ordered = candidates.filter { $0.usesSameInputs(as: previous) }
+            + candidates.filter { !$0.usesSameInputs(as: previous) }
+        let previousZoom = previous.back.videoZoomFactor
+        let displayZoom = previousZoom / zoomScaleToHardware
+        let restoreAudio = hasAudio
+        var attached: VideoConfiguration? = previous
+
+        for candidate in ordered {
+            let targetZoom = displayZoom * zoomScale(for: candidate.back)
             do {
-                try self.setFormat(
-                    back,
-                    targetWidth: spec.sensorDimensions.width,
-                    targetHeight: spec.sensorDimensions.height,
-                    fps: spec.fps,
-                    preservingZoom: prevZoom
-                )
-                backInput.videoMinFrameDurationOverride = CMTime(value: 1, timescale: spec.fps)
+                try installConfiguration(candidate, replacing: attached, hardwareZoom: targetZoom, withAudio: restoreAudio)
+                attached = candidate
+                guard session.hardwareCost <= 1.0 else { continue }
+                if !session.isRunning { session.startRunning() }
+                guard session.isRunning else { continue }
             } catch {
-                self.session.commitConfiguration()
-                self.publish { $0.errorMessage = "当前双摄模式不支持 \(spec.menuTitle)" }
-                return
+                attached = nil
+                StartupDiagnostics.record("format.switch failed spec=\(spec.rawValue) \(error.localizedDescription)")
+                continue
             }
-            self.session.commitConfiguration()
 
-            if self.session.hardwareCost <= 1.0 {
-                self.activeVideoSpec = spec
-                let appliedZoom = back.videoZoomFactor
-                let (minZ, maxZ, presets) = self.computeZoomCapabilities()
-                self.publish {
-                    let bounds = $0.previewLayers?.back.bounds.size ?? .zero
-                    StartupDiagnostics.record("format.applied from=\(previousSpec.rawValue) to=\(spec.rawValue) zoomBefore=\(prevZoom) zoomAfter=\(appliedZoom) previewBounds=\(bounds)")
-                    $0.videoSpec = spec
-                    $0.minZoom = minZ
-                    $0.maxZoom = maxZ
-                    $0.zoomPresets = presets
-                }
-            } else {
-                // Rollback if multi-cam hardware budget exceeded.
-                self.session.beginConfiguration()
-                try? back.lockForConfiguration()
-                back.activeFormat = prevFormat
-                back.activeVideoMinFrameDuration = prevMinDur
-                back.activeVideoMaxFrameDuration = prevMaxDur
-                back.videoZoomFactor = prevZoom
-                back.unlockForConfiguration()
-                backInput.videoMinFrameDurationOverride = prevDurationOverride
-                self.session.commitConfiguration()
-                self.activeVideoSpec = previousSpec
-                self.publish {
-                    $0.videoSpec = previousSpec
-                    $0.errorMessage = "双摄同时采集硬件负载受限，当前设备不支持 \(spec.menuTitle)"
-                }
+            let changedBack = previous.back !== candidate.back
+            if changedBack { setTorchLocked(false) }
+            activeConfiguration = candidate
+            zoomScaleToHardware = zoomScale(for: candidate.back)
+            let zoom = candidate.back.videoZoomFactor / zoomScaleToHardware
+            let (minZoom, maxZoom, presets) = computeZoomCapabilities()
+            let cost = session.hardwareCost
+            publish {
+                guard $0.startGeneration == generation else { return }
+                let bounds = $0.previewLayers?.back.bounds.size ?? .zero
+                StartupDiagnostics.record("format.applied from=\(previous.spec.rawValue) to=\(spec.rawValue) back=\(candidate.back.deviceType.rawValue) front=\(candidate.front.deviceType.rawValue) cost=\(cost) zoomBefore=\(displayZoom) zoomAfter=\(zoom) previewBounds=\(bounds)")
+                $0.videoSpec = spec
+                $0.zoom = zoom
+                $0.minZoom = minZoom
+                $0.maxZoom = maxZoom
+                $0.zoomPresets = presets
+                if changedBack { $0.torchOn = false }
+                $0.changingVideoSpec = false
             }
+            return
+        }
+
+        var restored = false
+        do {
+            try installConfiguration(previous, replacing: attached, hardwareZoom: previousZoom, withAudio: restoreAudio)
+            if !session.isRunning { session.startRunning() }
+            restored = session.isRunning
+        } catch {
+            StartupDiagnostics.record("format.rollback failed \(error.localizedDescription)")
+        }
+        if !restored { resetSession() }
+        configurations.removeValue(forKey: spec)
+        let specs = verifiedVideoSpecs
+        let recovered = restored
+        publish {
+            guard $0.startGeneration == generation else { return }
+            $0.supportedVideoSpecs = specs
+            $0.changingVideoSpec = false
+            $0.ready = recovered
+            $0.startupFailed = !recovered
+            $0.status = recovered ? "" : "无法恢复双摄预览"
+            $0.errorMessage = "当前双摄模式不支持 \(spec.menuTitle)"
         }
     }
 
@@ -492,39 +529,16 @@ final class CameraController: NSObject, ObservableObject,
         return (minDisplay, maxDisplay, presets)
     }
 
-    private func computeSupportedVideoSpecs() -> [VideoSpec] {
-        guard let device = backDevice else { return [.hd720p30, .hd1080p30] }
-        var supported: [VideoSpec] = []
-        for spec in VideoSpec.allCases {
-            let target = spec.sensorDimensions
-            let fps = Double(spec.fps)
-            let hasMatch = device.formats.contains { format in
-                guard format.isMultiCamSupported else { return false }
-                let d = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-                let w = max(d.width, d.height), h = min(d.width, d.height)
-                guard w == target.width && h == target.height else { return false }
-                return format.videoSupportedFrameRateRanges.contains {
-                    $0.minFrameRate <= fps && $0.maxFrameRate >= fps
-                }
-            }
-            if hasMatch {
-                supported.append(spec)
-            }
-        }
-        if !supported.contains(activeVideoSpec) {
-            supported.insert(activeVideoSpec, at: 0)
-        }
-        return supported.isEmpty ? [activeVideoSpec] : supported
-    }
-
-    /// 按设备支持的组合配置双摄，优先保留多镜头变焦，超出硬件预算时降档。
+    /// 会话启动前用实际采集图验证每档带宽，恢复前台时复用结果。
     private func configureDualCamera() throws {
         StartupDiagnostics.record("devices.discovery begin")
         let backTypes: [AVCaptureDevice.DeviceType] = [
             .builtInTripleCamera,
             .builtInDualWideCamera,
             .builtInDualCamera,
-            .builtInWideAngleCamera
+            .builtInWideAngleCamera,
+            .builtInUltraWideCamera,
+            .builtInTelephotoCamera
         ]
         let frontTypes: [AVCaptureDevice.DeviceType] = [.builtInWideAngleCamera, .builtInTrueDepthCamera]
         let discovery = AVCaptureDevice.DiscoverySession(
@@ -550,65 +564,89 @@ final class CameraController: NSObject, ObservableObject,
             throw CaptureError("找不到可同时使用的前后摄像头组合")
         }
 
-        let frontSize = VideoSpec.hd720p30.sensorDimensions
-        let tiers = pairs.map { (pair: $0, spec: VideoSpec.hd1080p30) }
-            + pairs.map { (pair: $0, spec: VideoSpec.hd720p30) }
-        var lastError: Error = CaptureError("此设备的双摄硬件负载过高，无法启动当前组合")
-        for tier in tiers {
-            let backSize = tier.spec.sensorDimensions
-            StartupDiagnostics.record("configuration.try back=\(tier.pair.back.deviceType.rawValue) front=\(tier.pair.front.deviceType.rawValue) spec=\(tier.spec.rawValue)")
-            session.beginConfiguration()
-            clearConfiguration()
-            do {
-                try addCamera(
-                    tier.pair.back,
-                    output: backOutput,
-                    previewLayer: pipeline.previews.back,
-                    mirrored: false,
-                    targetWidth: backSize.width,
-                    targetHeight: backSize.height
-                )
-                try addCamera(
-                    tier.pair.front,
-                    output: frontOutput,
-                    previewLayer: pipeline.previews.front,
-                    mirrored: true,
-                    targetWidth: frontSize.width,
-                    targetHeight: frontSize.height
-                )
-            } catch {
-                StartupDiagnostics.record("configuration.failed \(error.localizedDescription)")
-                clearConfiguration()
-                session.commitConfiguration()
-                lastError = error
-                continue
-            }
-            StartupDiagnostics.record("configuration.commit begin")
-            session.commitConfiguration()
-
-            let cost = session.hardwareCost
-            StartupDiagnostics.record("configuration.commit returned hardwareCost=\(cost)")
-            if cost <= 1.0 {
-                backDevice = tier.pair.back
-                frontDevice = tier.pair.front
-                activeVideoSpec = tier.spec
-                applyInitialZoomScale(for: tier.pair.back)
-                return
+        configurations.removeAll()
+        var attached: VideoConfiguration?
+        for pair in pairs {
+            let frontFormats = captureFormats(for: pair.front, spec: .hd720p30, allowNearby: true)
+            guard let frontFormat = frontFormats.first else { continue }
+            for spec in VideoSpec.allCases {
+                if configurations[spec]?.contains(where: { $0.back === pair.back }) == true { continue }
+                for backFormat in captureFormats(for: pair.back, spec: spec) {
+                    let candidate = VideoConfiguration(
+                        spec: spec, back: pair.back, front: pair.front,
+                        backFormat: backFormat, frontFormat: frontFormat
+                    )
+                    do {
+                        try installConfiguration(candidate, replacing: attached)
+                        attached = candidate
+                        guard session.hardwareCost <= 1.0 else { continue }
+                        configurations[spec, default: []].append(candidate)
+                        StartupDiagnostics.record("format.verified spec=\(spec.rawValue) back=\(pair.back.deviceType.rawValue) front=\(pair.front.deviceType.rawValue) cost=\(session.hardwareCost)")
+                        break
+                    } catch {
+                        attached = nil
+                        StartupDiagnostics.record("format.probe failed spec=\(spec.rawValue) \(error.localizedDescription)")
+                    }
+                }
             }
         }
 
-        throw lastError
+        guard let initial = configurations[.hd1080p30]?.first
+                ?? configurations[.hd720p30]?.first
+                ?? verifiedVideoSpecs.first.flatMap({ configurations[$0]?.first }) else {
+            throw CaptureError("找不到满足硬件负载限制的双摄录制规格")
+        }
+        let scale = zoomScale(for: initial.back)
+        try installConfiguration(initial, replacing: attached, hardwareZoom: scale)
+        activeConfiguration = initial
+        zoomScaleToHardware = scale
+        StartupDiagnostics.record("format.available specs=\(verifiedVideoSpecs.map(\.rawValue).joined(separator: ","))")
     }
 
-    private func applyInitialZoomScale(for device: AVCaptureDevice) {
+    private func zoomScale(for device: AVCaptureDevice) -> CGFloat {
         let hasUltraWide = device.deviceType == .builtInTripleCamera || device.deviceType == .builtInDualWideCamera
-        let scale = hasUltraWide
+        return hasUltraWide
             ? CGFloat(device.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue ?? 2.0)
             : 1.0
-        zoomScaleToHardware = scale
-        guard scale > 1.0, (try? device.lockForConfiguration()) != nil else { return }
-        defer { device.unlockForConfiguration() }
-        device.videoZoomFactor = min(device.activeFormat.videoMaxZoomFactor, scale)
+    }
+
+    private func installConfiguration(
+        _ configuration: VideoConfiguration,
+        replacing previous: VideoConfiguration?,
+        hardwareZoom: CGFloat? = nil,
+        withAudio: Bool = false
+    ) throws {
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        if let previous, configuration.usesSameInputs(as: previous),
+           let backInput = session.inputs.compactMap({ $0 as? AVCaptureDeviceInput })
+            .first(where: { $0.device === configuration.back }) {
+            try setFormat(configuration.backFormat, on: backInput, fps: configuration.spec.fps, preservingZoom: hardwareZoom)
+        } else {
+            clearConfiguration()
+            do {
+                try addCamera(
+                    configuration.back, format: configuration.backFormat, fps: configuration.spec.fps,
+                    output: backOutput, previewLayer: pipeline.previews.back, mirrored: false, preservingZoom: hardwareZoom
+                )
+                try addCamera(
+                    configuration.front, format: configuration.frontFormat, fps: VideoSpec.hd720p30.fps,
+                    output: frontOutput, previewLayer: pipeline.previews.front, mirrored: true
+                )
+            } catch {
+                clearConfiguration()
+                throw error
+            }
+        }
+        if withAudio { configureAuthorizedMicrophone() }
+    }
+
+    private func resetSession() {
+        if session.isRunning { session.stopRunning() }
+        session.beginConfiguration()
+        clearConfiguration()
+        session.commitConfiguration()
+        activeConfiguration = nil
     }
 
     private func clearConfiguration() {
@@ -618,39 +656,44 @@ final class CameraController: NSObject, ObservableObject,
         hasAudio = false
     }
 
-    private func setFormat(
-        _ device: AVCaptureDevice,
-        targetWidth: Int32,
-        targetHeight: Int32,
-        fps: Int32 = 30,
-        preservingZoom: CGFloat? = nil
-    ) throws {
-        let tw = Double(targetWidth), th = Double(targetHeight)
-        let targetFPS = Double(fps)
-        var bestFormat: AVCaptureDevice.Format?
-        var bestScore = Double.infinity
-
+    private func captureFormats(
+        for device: AVCaptureDevice,
+        spec: VideoSpec,
+        allowNearby: Bool = false
+    ) -> [AVCaptureDevice.Format] {
+        let target = spec.sensorDimensions
+        let fps = Double(spec.fps)
+        var exact: [AVCaptureDevice.Format] = []
+        var nearest: (format: AVCaptureDevice.Format, score: Double)?
         for format in device.formats where format.isMultiCamSupported {
             let d = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             let w = max(d.width, d.height), h = min(d.width, d.height)
             guard w <= 3840, h <= 2160, w >= 640, h >= 480 else { continue }
-            guard format.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= targetFPS && $0.maxFrameRate >= targetFPS }) else {
+            guard format.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= fps && $0.maxFrameRate >= fps }) else {
                 continue
             }
-            let score = abs(Double(w) - tw) + abs(Double(h) - th) + abs(Double(w) / Double(h) - 16.0 / 9.0) * 1000
-            if score < bestScore {
-                bestScore = score
-                bestFormat = format
-                if score == 0 { break } // Exact match found — stop scanning immediately.
+            if w == target.width, h == target.height {
+                exact.append(format)
+            } else if allowNearby {
+                let score = abs(Double(w - target.width)) + abs(Double(h - target.height))
+                    + abs(Double(w) / Double(h) - 16.0 / 9.0) * 1000
+                if score < (nearest?.score ?? .infinity) { nearest = (format, score) }
             }
         }
+        if exact.isEmpty, let nearest { return [nearest.format] }
+        return exact
+    }
 
-        guard let format = bestFormat else {
-            throw CaptureError("\(device.localizedName) 没有适用的多摄像头 \(fps) fps 格式")
-        }
+    private func setFormat(
+        _ format: AVCaptureDevice.Format,
+        on input: AVCaptureDeviceInput,
+        fps: Int32,
+        preservingZoom: CGFloat?
+    ) throws {
+        let device = input.device
         try device.lockForConfiguration()
         defer { device.unlockForConfiguration() }
-        device.activeFormat = format
+        if device.activeFormat !== format { device.activeFormat = format }
         let duration = CMTime(value: 1, timescale: fps)
         device.activeVideoMinFrameDuration = duration
         device.activeVideoMaxFrameDuration = duration
@@ -660,23 +703,24 @@ final class CameraController: NSObject, ObservableObject,
         }
         if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
         if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+        // MultiCam 以输入的帧率上限为该设备预留带宽。
+        input.videoMinFrameDurationOverride = duration
     }
 
     private func addCamera(
         _ device: AVCaptureDevice,
+        format: AVCaptureDevice.Format,
+        fps: Int32,
         output: AVCaptureVideoDataOutput,
         previewLayer: AVCaptureVideoPreviewLayer,
         mirrored: Bool,
-        targetWidth: Int32,
-        targetHeight: Int32
+        preservingZoom: CGFloat? = nil
     ) throws {
         StartupDiagnostics.record("input.begin type=\(device.deviceType.rawValue) position=\(device.position.rawValue)")
         let input = try AVCaptureDeviceInput(device: device)
         guard session.canAddInput(input) else { throw CaptureError("无法添加 \(device.localizedName)") }
         session.addInputWithNoConnections(input)
-        try setFormat(device, targetWidth: targetWidth, targetHeight: targetHeight)
-        // MultiCam 按输入的帧率上限预留带宽，单独设置 activeVideoMinFrameDuration 不会降低预算。
-        input.videoMinFrameDurationOverride = device.activeVideoMinFrameDuration
+        try setFormat(format, on: input, fps: fps, preservingZoom: preservingZoom)
 
         guard session.canAddOutput(output) else { throw CaptureError("无法添加视频输出") }
         session.addOutputWithNoConnections(output)
@@ -750,7 +794,7 @@ final class CameraController: NSObject, ObservableObject,
             return
         }
 
-        guard ready, !savingVideo, !preparingRecording else { return }
+        guard ready, !savingVideo, !preparingRecording, !changingVideoSpec else { return }
         preparingRecording = true
         prepareRecordingAudio(generation: startGeneration)
     }
@@ -799,7 +843,7 @@ final class CameraController: NSObject, ObservableObject,
     }
 
     func takePhoto(aspect: AspectRatioMode) {
-        guard ready, !recording else { return }
+        guard ready, !recording, !changingVideoSpec else { return }
         impactFeedback.impactOccurred()
         AudioServicesPlaySystemSound(1108)
 
